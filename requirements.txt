@@ -1,0 +1,6 @@
+torch>=2.8,<=2.14.1                 # Windows PyPI wheel은 CPU 전용
+transformers>=5.19,<6               # qwen3_5 모델과 아래 cache 구조를 5.19.0에서 확인
+numpy>=2.0,<3
+psutil>=6,<8
+python-dotenv>=1.0,<2
+google-api-python-client>=2.111,<3  # Google 검색 tool
