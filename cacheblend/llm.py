@@ -3,6 +3,7 @@
 modes
   original : baseline LocalLLM.generate, untouched (reference)
   share    : (1) reuse the donor document cache as is
+  correct  : (2) + GDN end-state correction and recomputation of the top `recompute_ratio` tokens (gdn.py)
 """
 import logging
 import re
@@ -13,11 +14,12 @@ import torch
 from execution.llm.local_llm import LocalLLM
 from execution.llm.profiler import memory_mb
 
+from . import gdn
 from .pin_memory import pin
 from .segments import PREFILL_CHUNK, cache_bytes, chat_text, clone_cache, encode_segments, prefill
 from .splice import splice
 
-MODES = ("original", "share")
+MODES = ("original", "share", "correct")
 logger = logging.getLogger("cacheblend")
 
 
@@ -27,13 +29,14 @@ def text_model(model):
 
 
 class BlendLLM(LocalLLM):
-    def __init__(self, model, dtype=None, mode="share", pin_mb=None):
+    def __init__(self, model, dtype=None, mode="correct", pin_mb=None, recompute_ratio=0.1):
         super().__init__(model, dtype)
         assert mode in MODES, mode
         self.mode = mode
+        self.recompute_ratio = recompute_ratio
         self.tm = text_model(self.model)
         self.layer_types = self.tm.config.layer_types
-        self.gdn_ids = [i for i, t in enumerate(self.layer_types) if t != "full_attention"]
+        self.lay = gdn.install(self.tm) if mode == "correct" else None
         self.doc = None      # shared task text of the current sample
         self.donor = None    # cache and material saved by the first call of the sample
         self.records = []    # generated token ids per call (written to calls_ids.jsonl)
@@ -45,17 +48,37 @@ class BlendLLM(LocalLLM):
 
     # ---- donor: first call of a sample ------------------------------------------------------------
     def _prefill_donor(self, pre, doc, chunk):
-        _, past = prefill(self.model, pre + doc, None, chunk)
-        self.donor = {"doc": doc, "pre_len": len(pre), "cache": clone_cache(past)}
-        return past, {}
+        if self.lay is None:
+            _, past = prefill(self.model, pre + doc, None, chunk)
+            s0 = mat = None
+        else:
+            # [pre] and [doc] separately: the role-prompt end state S0 is needed for dS0
+            past, s0, mat = gdn.donor_prefill(self.model, self.lay, pre, doc, chunk)
+        self.donor = {"doc": doc, "pre_len": len(pre), "cache": clone_cache(past), "s0": s0, "mat": mat}
+        return past, self._store_metrics()
+
+    def _store_metrics(self):
+        d = self.donor
+        return {"donor_cache_bytes": cache_bytes(d["cache"]),
+                "material_bytes": d["mat"].nbytes() if d["mat"] is not None else 0}
 
     # ---- reuse: later calls --------------------------------------------------------------------
     def _prefill_reuse(self, pre, doc, chunk):
         d = self.donor
         _, past_pre = prefill(self.model, pre, None, chunk)
         delta = len(pre) - d["pre_len"]
-        past = splice(past_pre, d["cache"], d["pre_len"], len(doc), delta, self.layer_types, self.tm.rotary_emb)
-        return past, {"rope_delta": delta}
+        if self.lay is None:
+            past = splice(past_pre, d["cache"], d["pre_len"], len(doc), delta, self.layer_types, self.tm.rotary_emb)
+            return past, {"rope_delta": delta, **self._store_metrics()}
+
+        lay, mat = self.lay, d["mat"]
+        dS0 = gdn.delta_s0(past_pre, d["s0"], lay)
+        states = gdn.corrected_states(d["cache"], mat, dS0, lay)
+        past = splice(past_pre, d["cache"], d["pre_len"], len(doc), delta, self.layer_types, self.tm.rotary_emb,
+                      gdn_states=states)
+        S = gdn.select(gdn.dev_scores(mat, dS0, lay), self.recompute_ratio)
+        gdn.recompute(self.tm, lay, past, S, len(pre), mat, dS0)
+        return past, {"rope_delta": delta, "recomputed_tokens": len(S), **self._store_metrics()}
 
     @torch.inference_mode()
     def generate(self, messages, max_new_tokens, prefill_chunk=PREFILL_CHUNK):
