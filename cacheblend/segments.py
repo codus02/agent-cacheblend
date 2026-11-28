@@ -29,12 +29,17 @@ def encode_segments(tokenizer, text, doc):
 
 
 @torch.inference_mode()
-def prefill(model, ids, past=None, chunk=PREFILL_CHUNK):
-    """Feed `ids` (list[int]) chunk by chunk. Returns (last-position logits [vocab] or None, cache)."""
+def prefill(model, ids, past=None, chunk=PREFILL_CHUNK, keep_last=False):
+    """Feed `ids` (list[int]) chunk by chunk. Returns (last-position logits [vocab] or None, cache).
+
+    keep_last: compute the LM head for the last token of each chunk only (logits_to_keep=1). Prefill only needs
+    the next-token logits, so this is lossless and skips a [chunk x vocab] matmul per chunk.
+    """
     out = None
+    kw = {"logits_to_keep": 1} if keep_last else {}
     for s in range(0, len(ids), chunk):
         x = torch.tensor([ids[s:s + chunk]])
-        out = model(input_ids=x, past_key_values=past, use_cache=True)
+        out = model(input_ids=x, past_key_values=past, use_cache=True, **kw)
         past = out.past_key_values
     return (out.logits[0, -1] if out is not None else None), past
 

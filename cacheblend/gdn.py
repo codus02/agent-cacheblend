@@ -77,10 +77,12 @@ class Material:
         self.core = {i: torch.cat(_REC["core"].pop(i), dim=1) for i in lay.gdn}
         self.u = {i: torch.cat(_REC["u"].pop(i), dim=1) for i in lay.gdn}
         self.M = dict(_REC["P"])
+        self.pool = None  # candidate token positions when the material is shrunk (store.apply_pool)
         assert all(v.shape[1] == self.n for v in self.core.values()), "GDN capture length mismatch"
 
     def nbytes(self):
-        return sum(v.nbytes for d in (self.core, self.u, self.M) for v in d.values())
+        b = sum(v.nbytes for d in (self.core, self.u, self.M) for v in d.values())
+        return b + (self.pool.nbytes if self.pool is not None else 0)
 
 
 def doc_chunk(n, chunk):
@@ -89,13 +91,13 @@ def doc_chunk(n, chunk):
 
 
 @torch.inference_mode()
-def donor_prefill(model, lay, pre, doc, chunk):
+def donor_prefill(model, lay, pre, doc, chunk, keep_last=False):
     """Prefill [pre] then [doc] while recording the material. Returns (cache, start states S0, Material)."""
-    _, past = prefill(model, pre, None, chunk)
+    _, past = prefill(model, pre, None, chunk, keep_last)
     s0 = {i: past.layers[i].recurrent_states[0].clone() for i in lay.gdn}
     _REC.update(on=True, core={}, u={}, P={})
     try:
-        _, past = prefill(model, doc, past, doc_chunk(len(doc), chunk))
+        _, past = prefill(model, doc, past, doc_chunk(len(doc), chunk), keep_last)
     finally:
         _REC["on"] = False
     mat = Material(lay, doc)
@@ -126,13 +128,19 @@ def dev_scores(mat, dS0, lay):
     return s
 
 
-def select(scores, ratio):
-    """Top `ratio` of document tokens by score, in position order."""
+def select(scores, ratio, pool=None):
+    """Top `ratio` of document tokens by score, in position order. With a candidate pool, only pool tokens."""
     n = scores.shape[0]
     if ratio >= 1:
-        return torch.arange(n)
+        return torch.arange(n) if pool is None else pool
     k = max(1, int(round(ratio * n)))
-    return torch.topk(scores.float(), k).indices.sort().values
+    score = scores.float()
+    if pool is not None:
+        k = min(k, len(pool))
+        masked = torch.full_like(score, float("-inf"))
+        masked[pool] = score[pool]
+        score = masked
+    return torch.topk(score, k).indices.sort().values
 
 
 class _Insert:

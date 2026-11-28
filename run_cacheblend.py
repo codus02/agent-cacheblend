@@ -1,10 +1,11 @@
 """Run the baseline pipeline (run.py) with cross-agent document-cache sharing.
 
-python run_cacheblend.py --mode correct --model qwen3.5-0.8b --benchmark longbench --context_length 4k --tools calculator --num_samples 12
+python run_cacheblend.py --mode final --model qwen3.5-0.8b --benchmark longbench --context_length 4k --tools calculator --num_samples 12
 
 Options handled here (everything else is passed to run.py unchanged):
-  --mode             original | share (1) | correct (2)
+  --mode             original | share (1) | correct (2) | final (3, default)
   --recompute_ratio  share of document tokens recomputed per reused call (default 0.1)
+  --pool_ratio       final only: share of document tokens that keep recomputation material (default 0.3)
   --pin_mb           Windows only: pin this many MB of working set and lock the weights (measurement aid)
 
 Besides run.py's outputs, calls_ids.jsonl stores the generated token ids of every call,
@@ -23,8 +24,9 @@ from execution import pipeline
 
 def parse_args():
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--mode", choices=MODES, default="correct")
+    p.add_argument("--mode", choices=MODES, default="final")
     p.add_argument("--recompute_ratio", type=float, default=0.1)
+    p.add_argument("--pool_ratio", type=float, default=0.3)
     p.add_argument("--pin_mb", type=int, default=None)
     opts, rest = p.parse_known_args()
     sys.argv = [sys.argv[0]] + rest
@@ -43,7 +45,8 @@ def main():
     state = {}
 
     def make_llm(model, dtype=None):
-        state["llm"] = BlendLLM(model, dtype, mode=opts.mode, pin_mb=opts.pin_mb, recompute_ratio=opts.recompute_ratio)
+        state["llm"] = BlendLLM(model, dtype, mode=opts.mode, pin_mb=opts.pin_mb,
+                                recompute_ratio=opts.recompute_ratio, pool_ratio=opts.pool_ratio)
         logging.getLogger("cacheblend").info("options: %s", vars(opts))
         return state["llm"]
 
